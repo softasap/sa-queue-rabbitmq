@@ -1,3 +1,6 @@
 ---
 # tasks file for sa-queue-rabbitmq
-  - include: tasks_rabbitmq.yml
+  - name: RabbitMQ | Load platform tasks
+    ansible.builtin.include_tasks: tasks_rabbitmq.yml
+    tags:
+      - rabbitmq
