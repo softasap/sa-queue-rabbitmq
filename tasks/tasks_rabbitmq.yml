@@ -1,117 +1,116 @@
-- name: RabbitMQ | Check if rabbitmq is installed
-  command: dpkg-query -W rabbitmq
-  register: rabbitmq_check_deb
-  become: yes
-  failed_when: rabbitmq_check_deb.rc > 1
-  changed_when: rabbitmq_check_deb.rc == 1
-  tags:
-    -rabbitmq
+---
+# RabbitMQ broker, family-aware distro-tracked packaging:
+#   Debian/Ubuntu (apt):  rabbitmq-server  (systemd, service rabbitmq-server)
+#   EL9 AppStream (dnf):  rabbitmq-server  (systemd, service rabbitmq-server)
+#   Alpine community(apk): rabbitmq        (openrc,  service rabbitmq)
+# The legacy GitHub-.deb pin (rabbitmq_version 3.7.9 + dead bintray erlang
+# repo) was dropped in the boilerplate migration — see README "Version policy".
+- name: RabbitMQ | Resolve family packaging facts
+  ansible.builtin.set_fact:
+    rabbitmq_package_name: "{{ 'rabbitmq-server' if ansible_os_family in ['Debian', 'RedHat'] else 'rabbitmq' }}"
+    rabbitmq_service_name: "{{ 'rabbitmq-server' if ansible_os_family in ['Debian', 'RedHat'] else 'rabbitmq' }}"
+    rabbitmq_config_path: "/etc/rabbitmq/rabbitmq.conf"
+    # kept for interface compat; intentionally NOT passed to the plugin
+    # module (see the plugins task note)
+    rabbitmq_plugins_prefix: ""
 
-- name: RabbitMQ | Add an Apt signing key
-  apt_key:
-    url: https://github.com/rabbitmq/signing-keys/releases/download/2.0/rabbitmq-release-signing-key.asc
-    state: present        
-  when: rabbitmq_check_deb.rc == 1
-  become: yes
-  tags:
-    -rabbitmq
-
-- name: RabbitMQ | Erlang repository by rabbitmq
-  apt_repository:
-    repo: "deb http://dl.bintray.com/rabbitmq/debian {{ansible_distribution_release}} erlang"
+- name: RabbitMQ | Install broker (distro package)
+  ansible.builtin.package:
+    name: "{{ rabbitmq_package_name }}"
     state: present
-    filename: bintray.erlang.list
-  when: rabbitmq_check_deb.rc == 1
-  become: yes
-  tags:
-    -rabbitmq
-
-- name: RabbitMQ | Install erlang-nox
-  apt: pkg="erlang-nox" state="present" update_cache="yes"
-  when: rabbitmq_check_deb.rc == 1
-  become: yes
-  tags:
-    -rabbitmq
-
-
-- name: RabbitMQ | Download package
-  get_url:
-#    url="https://github.com/rabbitmq/rabbitmq-server/releases/download/rabbitmq_v{{rabbitmq_version.replace('.','_')}}/rabbitmq-server_{{rabbitmq_version}}-1_all.deb"
-    url="https://github.com/rabbitmq/rabbitmq-server/releases/download/v{{rabbitmq_version}}/rabbitmq-server_{{rabbitmq_version}}-1_all.deb"
-    dest="/tmp/rabbitmq.deb"
-  when: rabbitmq_check_deb.rc == 1
-  tags:
-    -rabbitmq
-
-- name: RabbitMQ | Install package
-  apt: deb="/tmp/rabbitmq.deb"
   become: true
-  when: rabbitmq_check_deb.rc == 1
-  tags:
-    -rabbitmq
+  register: rabbitmq_install
+  retries: 3
+  delay: 15
+  until: rabbitmq_install is not failed
 
-- name: RabbitMQ | start service
-  service: name=rabbitmq-server state=started
-  when: docker_test is not defined
+- name: RabbitMQ | Ensure config directory exists
+  ansible.builtin.file:
+    path: "{{ rabbitmq_config_path | dirname }}"
+    state: directory
+    mode: "0755"
   become: true
-  tags:
-    -rabbitmq
 
-# http://docs.ansible.com/ansible/rabbitmq_user_module.html
+- name: RabbitMQ | Start and enable broker
+  # First boot is slow (epmd + mnesia init, 30-60s+): the readiness wait is
+  # the bounded wait_for below, never a sleep.
+  ansible.builtin.service:
+    name: "{{ rabbitmq_service_name }}"
+    state: started
+    enabled: true
+  become: true
+
+- name: RabbitMQ | Wait for the AMQP listener (bounded first-boot wait)
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5672
+    timeout: 180
+  changed_when: false
+
+- name: RabbitMQ | Wait for the node to answer the CLI (bounded first-boot wait)
+  # The AMQP port binds before the node is CLI-reachable (converge r1: the
+  # plugins task failed "requires the target node to be running" moments
+  # after wait_for passed) — gate rabbitmqctl-consuming tasks on a real
+  # node ping, bounded, never a sleep.
+  ansible.builtin.command: rabbitmqctl ping
+  become: true
+  changed_when: false
+  register: rabbitmq_cli_ping
+  retries: 30
+  delay: 5
+  until: rabbitmq_cli_ping.rc == 0
+
+- name: RabbitMQ | Enable plugins
+  # NOTE: no `prefix` — the module turns it into RABBITMQ_PLUGINS_DIR env,
+  # which breaks modern distro layouts (debian/trixie 4.x:
+  # :plugins_dir_does_not_exist; ubuntu2404: node "not running" because
+  # plugin discovery env poisons node reachability). rabbitmq-plugins
+  # autodetects its plugins dir correctly on every supported layout.
+  community.rabbitmq.rabbitmq_plugin:
+    names: "{{ item }}"
+    state: enabled
+  become: true
+  loop: "{{ rabbitmq_plugins }}"
+  register: rabbitmq_plugin_result
+  retries: 6
+  delay: 10
+  until: rabbitmq_plugin_result is not failed
+  notify: RabbitMQ | restart rabbitmq
+
+- name: RabbitMQ | Configure vhosts
+  community.rabbitmq.rabbitmq_vhost:
+    name: "{{ item }}"
+    state: present
+  become: true
+  loop: "{{ rabbitmq_vhosts | default([]) }}"
+
 - name: RabbitMQ | Remove users, if any
-  rabbitmq_user: user={{item}} state=absent
-  with_items:
-    - "{{rabbitmq_user_remove | default([])}}"
-  tags:
-    -rabbitmq
+  community.rabbitmq.rabbitmq_user:
+    user: "{{ item }}"
+    state: absent
+  become: true
+  loop: "{{ rabbitmq_user_remove | default([]) }}"
 
+- name: RabbitMQ | Manage users
+  # rabbitmqctl exits nonzero on "user already exists" — the module is
+  # check-then-act internally, keeping this idempotence-safe.
+  community.rabbitmq.rabbitmq_user:
+    user: "{{ item.user }}"
+    password: "{{ item.password }}"
+    configure_priv: "{{ item.configure_priv | default('.*') }}"
+    read_priv: "{{ item.read_priv | default('.*') }}"
+    write_priv: "{{ item.write_priv | default('.*') }}"
+    vhost: "{{ item.vhost | default('/') }}"
+    tags: "{{ item.tags | default(omit) }}"
+    state: present
+  become: true
+  no_log: true
+  loop: "{{ rabbitmq_users | default([]) }}"
 
-# http://docs.ansible.com/ansible/rabbitmq_vhost_module.html
-- name: RabbitMQ | Configure VHosts
-  rabbitmq_vhost: name={{item}}
-  with_items: "{{rabbitmq_vhosts | default([])}}"
-  tags:
-    -rabbitmq
-
-
-- name: RabbitMQ | Create users
-  rabbitmq_user: >
-      user={{item.user}}
-      password={{item.password}}
-      configure_priv={{item.configure_priv|default('.*')}}
-      read_priv={{item.read_priv|default('.*')}}
-      write_priv={{item.write_priv|default('.*')}}
-      vhost={{item.vhost|default('/')}}
-      tags={{item.tags|default('')}}
-  with_items: "{{rabbitmq_users | default([])}}"
-  tags:
-    -rabbitmq
-
-
-# http://docs.ansible.com/ansible/rabbitmq_plugin_module.html
-- name: RabbitMQ | Install plugins
-  rabbitmq_plugin: names={{item}} state=enabled prefix=/usr/lib/rabbitmq
-  with_items: "{{rabbitmq_plugins | default([])}}"
-  notify:
-    - restart rabbitmq
-  tags:
-    -rabbitmq
-
-- name: RabbitMQ | Template default config file
-  template: src="{{role_dir}}/templates/rabbitmq.config.j2" dest="/etc/rabbitmq/rabbitmq.config"
-  when: rabbitmq_properties is defined
-  become: yes
-  notify:
-    - restart rabbitmq
-  tags:
-    -rabbitmq
-
-- name: RabbitMQ | Patch optional settings /etc/rabbitmq/rabbitmq.config if any
-  lineinfile: dest=/etc/rabbitmq/rabbitmq.config  regexp="{{item.regexp}}" line="{{item.line}}" insertafter="{{item.insertaftertafter | default('EOF')}}"
-  with_items:
-    - "{{rabbitmq_properties | default()}}"
-  notify:
-    - restart rabbitmq
-  become: yes
-  tags:
-    -rabbitmq
+- name: RabbitMQ | Render rabbitmq.conf
+  ansible.builtin.template:
+    src: rabbitmq.conf.j2
+    dest: "{{ rabbitmq_config_path }}"
+    mode: "0644"
+  become: true
+  notify: RabbitMQ | restart rabbitmq

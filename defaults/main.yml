@@ -1,22 +1,38 @@
 ---
 # defaults file for sa-queue-rabbitmq
-  role_dir: "{{role_path}}"
-  root_dir: "{{role_dir}}"
+  role_dir: "{{ role_path }}"
+  root_dir: "{{ role_dir }}"
 
-  rabbitmq_version: 3.7.9
-  rabbitmq_properties: []
+  # VERSION POLICY (boilerplate §2i): installs are DISTRO-TRACKED since 1.3.0
+  # (apt rabbitmq-server / dnf rabbitmq-server / apk rabbitmq — versions
+  # differ per family by design). The legacy GitHub-.deb pin
+  # (rabbitmq_version: 3.7.9 + dead bintray erlang repo) was dropped in the
+  # boilerplate migration. The variable now carries the MINIMUM broker
+  # version the verify stage asserts.
+  rabbitmq_version: "3.8"
 
-# rabbitmq_remove_users
-#  - guest
+  # RabbitMQ cuttlefish config lines rendered into /etc/rabbitmq/rabbitmq.conf.
+  # The upstream-default watermark below is kept observable: molecule verify
+  # asserts this exact line lands in the rendered file.
+  rabbitmq_properties:
+    - "vm_memory_high_watermark.relative = 0.4"
 
+  # Plugins enabled at boot. rabbitmq_management ships the HTTP API on 15672
+  # used by ops tooling (rabbitmqadmin / UI) and by the molecule verify gold
+  # round-trip (declare queue -> publish -> consume -> assert payload).
+  rabbitmq_plugins:
+    - rabbitmq_management
 
-#rabbitmq_users:
-#  - user: root
-#    password: devroot
-#    vhost: /
-#    configure_priv: .*
-#    read_priv: .*
-#    write_priv: .*
-#    tags: root
-
-  rabbitmq_plugins: []
+  # Optional legacy interface (consumed with default([]) in tasks):
+  # rabbitmq_user_remove:
+  #   - guest
+  # rabbitmq_vhosts:
+  #   - myvhost
+  # rabbitmq_users:
+  #   - user: root
+  #     password: devroot
+  #     vhost: /
+  #     configure_priv: ".*"
+  #     read_priv: ".*"
+  #     write_priv: ".*"
+  #     tags: administrator

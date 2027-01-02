@@ -1,0 +1,2 @@
+- src: softasap.sa-queue-rabbitmq
+  name: sa_queue_rabbitmq

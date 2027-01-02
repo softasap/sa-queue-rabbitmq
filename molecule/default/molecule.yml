@@ -1,0 +1,67 @@
+---
+dependency:
+  name: galaxy
+# respect historical role name with dash
+role_name_check: 1
+driver:
+  name: vagrant
+  provider:
+    # libvirt (KVM/QEMU) is the default provider. Any other vagrant-supported
+    # provider (virtualbox, parallels, vmware_desktop, ...) can be used here.
+    name: libvirt
+  # Run vagrant up with --provision.
+  # Defaults to --no-provision)
+  provision: false
+  # vagrant-cachier configuration
+  # Defaults to 'machine'
+  # Any value different from 'machine' or 'box' will disable it
+  cachier: machine
+  # If set to false, set VAGRANT_NO_PARALLEL to '1'
+  # Defaults to true - but that can cause issues with multiple machines
+  parallel: false
+  default_box: 'cloud-image/ubuntu-24.04'
+platforms:
+  # EL9 (rocky9) SKIPPED: rabbitmq is not packaged in EL9 AppStream, BaseOS
+  # or EPEL 9 (dnf-repodata-verified 2026-12-28 — only librabbitmq client
+  # libs match) and this role stays distro-tracked per §2i (no upstream
+  # packagecloud pin redesign). See the lane session note.
+  # Alpine (alpine319) SKIPPED for the same reason: alpine community ships no
+  # rabbitmq server package in 3.18/3.19/3.20 (apk-search-verified
+  # 2026-12-28 — only rabbitmq-c client libs). See the lane session note.
+  - name: ubuntu2404
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: debian13
+    box: debian/trixie64
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+
+
+provisioner:
+  name: ansible
+  log: true
+  scenario:
+    name: default
+  inventory:
+    host_vars:
+      ubuntu2404:
+        role_under_test: ${MOLECULE_TEST_ROLE:-sa-queue-rabbitmq}
+      debian13:
+        role_under_test: ${MOLECULE_TEST_ROLE:-sa-queue-rabbitmq}
+  config_options:
+    defaults:
+      allow_world_readable_tmpfiles: true
+      callback_whitelist: profile_roles,profile_tasks,timer
+      # https://github.com/ansible/ansible/issues/40208
+      # https://github.com/ansible-community/molecule/issues/249
+      # https://github.com/ansible-community/molecule/issues/2626
+      ansible_python_interpreter: /usr/bin/python3
