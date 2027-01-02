@@ -1,7 +1,7 @@
 sa-queue-rabbitmq
 =================
 
-[![Build Status](https://github.com/softasap/sa-queue-rabbitmq/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-queue-rabbitmq/actions?query=workflow%3ACI)
+[![Build Status](https://github.com/softasap/sa-queue-rabbitmq/workflows/CI/badge.svg)](https://github.com/softasap/sa-queue-rabbitmq/actions?query=workflow%3ACI)
 
 RabbitMQ is a messaging broker - an intermediary for messaging. It gives your applications a common platform to send and receive messages, and your messages a safe place to live until received
 
