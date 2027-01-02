@@ -1,0 +1,6 @@
+## {{ ansible_managed }}
+## Managed by sa-queue-rabbitmq — rendered from the rabbitmq_properties list.
+## Format: RabbitMQ cuttlefish config (rabbitmq.conf), key = value lines.
+{% for prop in rabbitmq_properties %}
+{{ prop }}
+{% endfor %}

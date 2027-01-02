@@ -1,0 +1,10 @@
+---
+# Exercise the legacy users/vhosts interface on the test matrix (role
+# defaults keep both empty for production consumers).
+rabbitmq_vhosts:
+  - molecule_test_vhost
+rabbitmq_users:
+  - user: molecule_user
+    password: molecule_pass
+    vhost: molecule_test_vhost
+    tags: administrator

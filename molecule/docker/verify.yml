@@ -1,0 +1,263 @@
+---
+# Verify playbook for the docker scenario (same acceptance as default —
+# the safe cgroup-v2 recipe provides real systemd in the containers).
+# RabbitMQ acceptance (workability proof — the broker actually moves
+# messages): package + rendered rabbitmq.conf present, service
+# active+enabled (systemd) / started+enabled (openrc), 5672 + 15672
+# listeners, installed version asserted, and the GOLD round-trip: declare a
+# queue, publish a message, consume it back through the management plugin's
+# HTTP API, assert the payload matches.
+- name: Verify RabbitMQ installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    rabbitmq_package_name: "{{ 'rabbitmq-server' if ansible_os_family in ['Debian', 'RedHat'] else 'rabbitmq' }}"
+    rabbitmq_service_name: "{{ 'rabbitmq-server' if ansible_os_family in ['Debian', 'RedHat'] else 'rabbitmq' }}"
+    rabbitmq_config_path: "/etc/rabbitmq/rabbitmq.conf"
+    # verify is a separate play — role defaults are NOT loaded here
+    # (same precedence class as the sa-redis verify lesson)
+    rabbitmq_expected_conf_property: "vm_memory_high_watermark.relative = 0.4"
+    rabbitmq_expected_min_version: "3.8"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert broker package present
+      ansible.builtin.assert:
+        that:
+          - "rabbitmq_package_name in ansible_facts.packages"
+        fail_msg: "{{ rabbitmq_package_name }} package is not installed"
+        success_msg: "{{ rabbitmq_package_name }} package is installed"
+
+    - name: Verify | Parse installed broker version
+      vars:
+        rabbitmq_raw_version: "{{ ansible_facts.packages[rabbitmq_package_name][0].version }}"
+      ansible.builtin.set_fact:
+        rabbitmq_installed_version: "{{ rabbitmq_raw_version | regex_search('(\\d+\\.\\d+\\.\\d+)', '\\1') | first }}"
+        rabbitmq_installed_major: "{{ rabbitmq_raw_version | regex_search('^(\\d+)', '\\1') | first | int }}"
+        rabbitmq_installed_minor: "{{ rabbitmq_raw_version | regex_search('^\\d+\\.(\\d+)', '\\1') | first | int }}"
+
+    - name: Verify | Assert installed version meets the configured minimum
+      # distro-tracked packaging per §2i: apt/dnf/apk versions intentionally
+      # differ per family — each must still be semver-parseable and >= the
+      # rabbitmq_version minimum carried by the role defaults
+      ansible.builtin.assert:
+        that:
+          - rabbitmq_installed_version is match('^\d+\.\d+\.\d+$')
+          - rabbitmq_installed_major | int > 3 or rabbitmq_installed_minor | int >= (rabbitmq_expected_min_version.split('.')[1] | int)
+        fail_msg: "installed rabbitmq {{ rabbitmq_installed_version }} does not meet minimum {{ rabbitmq_expected_min_version }} (or is not clean semver)"
+        success_msg: "VERSION OK: {{ rabbitmq_package_name }} {{ rabbitmq_installed_version }} >= {{ rabbitmq_expected_min_version }} (distro-tracked, spread across families is expected)"
+
+    - name: Verify | Cross-check rabbitmqctl reports the same version
+      ansible.builtin.command: rabbitmqctl version
+      changed_when: false
+      register: rabbitmqctl_version
+
+    - name: Verify | Assert rabbitmqctl version matches package version
+      ansible.builtin.assert:
+        that:
+          - rabbitmqctl_version.stdout | trim is match('^' ~ rabbitmq_installed_version)
+        fail_msg: "rabbitmqctl reports {{ rabbitmqctl_version.stdout | trim }} but package facts say {{ rabbitmq_installed_version }}"
+        success_msg: "rabbitmqctl agrees with the package: {{ rabbitmq_installed_version }}"
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active {{ rabbitmq_service_name }}
+      changed_when: false
+      register: rabbitmq_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled {{ rabbitmq_service_name }}
+      changed_when: false
+      register: rabbitmq_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - rabbitmq_service_active.stdout | trim == 'active'
+          - rabbitmq_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "rabbitmq service is not running/enabled"
+        success_msg: "rabbitmq service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service status (openrc/alpine)
+      # service_facts crashes on openrc — plain rc-service query instead
+      ansible.builtin.command: rc-service rabbitmq status
+      changed_when: false
+      register: rabbitmq_openrc_status
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert service is in default runlevel (openrc/alpine)
+      ansible.builtin.command: rc-update show default
+      changed_when: false
+      register: rabbitmq_openrc_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert service started and enabled (openrc/alpine)
+      ansible.builtin.assert:
+        that:
+          - rabbitmq_openrc_status.rc == 0
+          - "'rabbitmq' in rabbitmq_openrc_enabled.stdout"
+        fail_msg: "rabbitmq openrc service is not started or not in the default runlevel"
+        success_msg: "rabbitmq openrc service is started and enabled (default runlevel)"
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Collect TCP listeners (ss)
+      ansible.builtin.command: ss -tln
+      changed_when: false
+      register: rabbitmq_listeners_ss
+      when: ansible_os_family != 'Alpine'
+
+    - name: Verify | Collect TCP listeners (netstat, alpine busybox)
+      ansible.builtin.command: netstat -tln
+      changed_when: false
+      register: rabbitmq_listeners_netstat
+      when: ansible_os_family == 'Alpine'
+
+    - name: Verify | Assert AMQP 5672/tcp is bound
+      vars:
+        rabbitmq_listener_dump: "{{ rabbitmq_listeners_ss.stdout if ansible_os_family != 'Alpine' else rabbitmq_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':5672' in rabbitmq_listener_dump"
+        fail_msg: "no listener bound on 5672/tcp"
+        success_msg: "AMQP listener bound on 5672/tcp"
+
+    - name: Verify | Assert management 15672/tcp is bound
+      vars:
+        rabbitmq_listener_dump: "{{ rabbitmq_listeners_ss.stdout if ansible_os_family != 'Alpine' else rabbitmq_listeners_netstat.stdout }}"
+      ansible.builtin.assert:
+        that:
+          - "':15672' in rabbitmq_listener_dump"
+        fail_msg: "no listener bound on 15672/tcp"
+        success_msg: "management plugin listener bound on 15672/tcp"
+
+    - name: Verify | Stat rendered config file
+      ansible.builtin.stat:
+        path: "{{ rabbitmq_config_path }}"
+      register: rabbitmq_conf
+
+    - name: Verify | Assert rendered config exists
+      ansible.builtin.assert:
+        that:
+          - rabbitmq_conf.stat.exists
+        fail_msg: "{{ rabbitmq_config_path }} is missing"
+        success_msg: "{{ rabbitmq_config_path }} exists"
+
+    - name: Verify | Assert a default property is observable in the config
+      ansible.builtin.command: grep -F '{{ rabbitmq_expected_conf_property }}' {{ rabbitmq_config_path }}
+      changed_when: false
+      register: rabbitmq_conf_property
+      # noqa: command-instead-of-module
+
+    - name: Verify | Report config property assert
+      ansible.builtin.assert:
+        that:
+          - rabbitmq_conf_property.rc == 0
+        fail_msg: "{{ rabbitmq_expected_conf_property }} not found in {{ rabbitmq_config_path }}"
+        success_msg: "CONFIG OK: {{ rabbitmq_expected_conf_property }} rendered into {{ rabbitmq_config_path }}"
+
+    # ---- GOLD acceptance: declare a queue, publish, consume, assert payload ----
+    # Through the management plugin's HTTP API on 15672 (the interface
+    # rabbitmqadmin itself drives). python3+urllib is used directly instead
+    # of downloading rabbitmqadmin because the CLI artifact served by the
+    # plugin varies per distro build (py2-era script on EL9 AppStream vs the
+    # Go binary on 4.x) — the HTTP API contract is identical everywhere.
+    - name: Verify | Wait for the management API (bounded — plugin loads after restart)
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 15672
+        timeout: 120
+      changed_when: false
+
+    - name: Verify | Acceptance | Declare queue, publish a message, consume it back
+      ansible.builtin.shell: |
+        python3 - <<'PYEOF'
+        import base64, json, urllib.request
+
+        BASE = "http://127.0.0.1:15672"
+        auth = base64.b64encode(b"guest:guest").decode()
+        headers = {"Authorization": "Basic " + auth, "Content-Type": "application/json"}
+
+        def call(method, path, body=None):
+            req = urllib.request.Request(
+                BASE + path,
+                data=json.dumps(body).encode() if body is not None else None,
+                headers=headers,
+                method=method,
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+            return json.loads(raw) if raw else {}
+
+        queue = "gold_queue"
+        payload = "gold-payload-from-molecule"
+        call("PUT", "/api/queues/%2F/" + queue, {"durable": False})
+        pub = call("POST", "/api/exchanges/%2F/amq.default/publish", {
+            "routing_key": queue,
+            "payload": payload,
+            "properties": {"delivery_mode": 2},
+            "payload_encoding": "string",
+        })
+        # modern management API answers {"routed": true} on success
+        # ({"published": ...} appears only on rejection paths)
+        assert pub.get("routed") is True or pub.get("published") is True, "publish rejected: %r" % pub
+        got = call("POST", "/api/queues/%2F/" + queue + "/get", {
+            "count": 1,
+            "ackmode": "ack_requeue_false",
+            "encoding": "auto",
+            "truncate": 50000,
+        })
+        assert got, "get returned no messages"
+        assert got[0].get("payload") == payload, "payload mismatch: %r" % got[0].get("payload")
+        print("GOLD OK: queue declared, published and consumed, payload=%r" % payload)
+        PYEOF
+      changed_when: false
+      register: rabbitmq_gold
+      # API first-read can race plugin/schema init — bounded retries, no sleeps
+      retries: 5
+      delay: 10
+      until: "'GOLD OK' in rabbitmq_gold.stdout"
+
+    - name: Verify | Assert the gold round-trip
+      ansible.builtin.assert:
+        that:
+          - "'GOLD OK' in rabbitmq_gold.stdout"
+          - "'gold-payload-from-molecule' in rabbitmq_gold.stdout"
+        fail_msg: "AMQP round-trip failed — broker does not move messages"
+        success_msg: "{{ rabbitmq_gold.stdout | trim }}"
+
+    - name: Verify | Assert molecule test vhost exists (users/vhosts interface)
+      ansible.builtin.command: rabbitmqctl -q list_vhosts
+      changed_when: false
+      register: rabbitmq_vhosts_list
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert molecule test user exists (users/vhosts interface)
+      ansible.builtin.command: rabbitmqctl -q list_users
+      changed_when: false
+      register: rabbitmq_users_list
+      # noqa: command-instead-of-module
+
+    - name: Verify | Assert vhost and user from the converge playbook vars
+      ansible.builtin.assert:
+        that:
+          - "'molecule_test_vhost' in rabbitmq_vhosts_list.stdout"
+          - "'molecule_user' in rabbitmq_users_list.stdout"
+        fail_msg: "converge-managed vhost/user missing from the broker"
+        success_msg: "USERS OK: vhost molecule_test_vhost + user molecule_user managed by the role"
+
+    - name: Verify | Report installed broker version
+      ansible.builtin.debug:
+        msg: "rabbitmq {{ rabbitmq_installed_version }} ({{ rabbitmq_package_name }} via {{ ansible_pkg_mgr }}, service {{ rabbitmq_service_name }})"
